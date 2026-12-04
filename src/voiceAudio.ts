@@ -80,20 +80,101 @@ export type WordDomToken = {
   endOffset: number
 }
 
-/** Normaliza palavra em português removendo acentos e pontuação para alinhamento STT. */
+const PT_NUMBER_MAP: Record<string, string> = {
+  zero: "0",
+  um: "1",
+  uma: "1",
+  dois: "2",
+  duas: "2",
+  tres: "3",
+  quatro: "4",
+  cinco: "5",
+  seis: "6",
+  sete: "7",
+  oito: "8",
+  nove: "9",
+  dez: "10",
+  onze: "11",
+  doze: "12",
+  treze: "13",
+  quatorze: "14",
+  catorze: "14",
+  quinze: "15",
+  dezesseis: "16",
+  dezessete: "17",
+  dezoito: "18",
+  dezenove: "19",
+  vinte: "20",
+  trinta: "30",
+  quarenta: "40",
+  cinquenta: "50",
+  sessenta: "60",
+  setenta: "70",
+  oitenta: "80",
+  noventa: "90",
+  cem: "100",
+  cento: "100",
+}
+
+const SINGLE_WORD_STOPWORDS = new Set([
+  "para",
+  "como",
+  "esta",
+  "este",
+  "essa",
+  "esse",
+  "isso",
+  "mais",
+  "muito",
+  "pelo",
+  "pela",
+  "pelos",
+  "pelas",
+  "uma",
+  "umas",
+  "uns",
+  "nao",
+  "sim",
+  "que",
+  "dos",
+  "das",
+  "nos",
+  "nas",
+  "por",
+  "sua",
+  "seu",
+  "seus",
+  "suas",
+  "entre",
+  "sobre",
+  "aqui",
+  "onde",
+  "toda",
+  "todo",
+  "todos",
+  "todas",
+  "tambem",
+  "ainda",
+  "agora",
+  "entao",
+  "voce",
+])
+
+/** Normaliza palavra em português removendo acentos, pontuação e equivalências numéricas. */
 export function normalizeSpeechWord(raw: string): string {
-  return raw
+  const clean = raw
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .replace(/[^a-z0-9]/g, "")
+  return PT_NUMBER_MAP[clean] ?? clean
 }
 
 export function tokenizeSpeechTranscript(transcript: string): string[] {
   if (!transcript.trim()) return []
   return transcript
     .trim()
-    .split(/\s+/)
+    .split(/[\s\-–—/]+/)
     .map(normalizeSpeechWord)
     .filter(Boolean)
 }
@@ -146,7 +227,7 @@ export function extractParagraphWordTokens(
     while (current) {
       const textNode = current as Text
       const value = textNode.nodeValue ?? ""
-      const wordRegex = /\S+/g
+      const wordRegex = /[^\s\-–—/]+/g
       let match: RegExpExecArray | null
       while ((match = wordRegex.exec(value)) !== null) {
         const raw = match[0]
@@ -241,8 +322,8 @@ export function evaluateLocalWindow(
   cursor: number,
   transcript: string,
   speechConfidence = 0.85,
-  lookBack = 3,
-  lookAhead = 30,
+  lookBack = 5,
+  lookAhead = 45,
 ): LocalWindowEvaluation {
   if (tokens.length === 0) {
     return { match: null, adherenceRatio: 0, spokenCount: 0 }
@@ -276,16 +357,19 @@ export function evaluateLocalWindow(
   const adherenceRatio =
     totalWeight > 0 ? Math.min(1, hitWeight / totalWeight) : 0
 
-  // 1) Busca sequência ordenada de 2 ou 3 palavras (inclui tolerância a 1 salto/ruído leve)
-  if (recent.length >= 2) {
+  const findSeqInRange = (
+    rangeStart: number,
+    rangeEnd: number,
+    requireDistinctive: boolean,
+  ): WordMatchResult | null => {
+    if (recent.length < 2 || rangeEnd <= rangeStart) return null
     let bestSeq: WordMatchResult | null = null
     for (let sIdx = recent.length - 1; sIdx >= 1; sIdx--) {
       const wPrev = recent[sIdx - 1]
       const wCurr = recent[sIdx]
-      for (let t = end; t >= start + 1; t--) {
+      for (let t = rangeEnd; t >= rangeStart + 1; t--) {
         const simCurr = wordSimilarity(tokens[t].word, wCurr)
         if (simCurr < 0.76) continue
-        // Verifica palavra anterior imediatamente ou com 1 palavra ignorada
         const simPrevExact = wordSimilarity(tokens[t - 1].word, wPrev)
         const simPrevSkip =
           t >= 2 && simPrevExact < 0.76
@@ -299,7 +383,14 @@ export function evaluateLocalWindow(
           t >= 2 &&
           wordSimilarity(tokens[t - 2].word, recent[sIdx - 2]) >= 0.76
         const matchedWords = hasTrigram ? 3 : 2
-        const distPenalty = Math.max(0, t - cursor) * 0.006
+        if (
+          requireDistinctive &&
+          matchedWords < 3 &&
+          !(wPrev.length >= 4 && wCurr.length >= 4)
+        ) {
+          continue
+        }
+        const distPenalty = Math.max(0, t - cursor) * 0.005
         const conf = Math.min(
           0.99,
           Math.max(
@@ -320,23 +411,43 @@ export function evaluateLocalWindow(
           }
         }
       }
-      if (bestSeq) {
-        return {
-          match: bestSeq,
-          adherenceRatio: Math.max(adherenceRatio, 0.55),
-          spokenCount: recent.length,
-        }
+      if (bestSeq) return bestSeq
+    }
+    return null
+  }
+
+  // 1) Busca sequência ordenada de 2 ou 3 palavras na janela local
+  const localSeq = findSeqInRange(start, end, false)
+  if (localSeq) {
+    return {
+      match: localSeq,
+      adherenceRatio: Math.max(adherenceRatio, 0.58),
+      spokenCount: recent.length,
+    }
+  }
+
+  // 2) Recuperação dentro do mesmo bloco caso o locutor tenha pulado um parágrafo inteiro
+  if (end < tokens.length - 1 && recent.length >= 2) {
+    const recoverySeq = findSeqInRange(
+      Math.max(0, end - 1),
+      tokens.length - 1,
+      true,
+    )
+    if (recoverySeq) {
+      return {
+        match: recoverySeq,
+        adherenceRatio: Math.max(adherenceRatio, 0.62),
+        spokenCount: recent.length,
       }
     }
   }
 
-  // 2) Fallback: palavra única significativa próxima ao cursor atual
+  // 3) Fallback: palavra única imediata ou substantivo/verbo significativo próximo ao cursor
   const tailWords = recent.slice(-2).reverse()
   for (const w of tailWords) {
-    const localEnd = Math.min(
-      tokens.length - 1,
-      cursor + (w.length >= 4 ? Math.min(lookAhead, 14) : 3),
-    )
+    const isContentWord = w.length >= 5 && !SINGLE_WORD_STOPWORDS.has(w)
+    const span = isContentWord ? 12 : SINGLE_WORD_STOPWORDS.has(w) ? 2 : 6
+    const localEnd = Math.min(tokens.length - 1, cursor + span)
     for (let t = Math.max(0, cursor - 1); t <= localEnd; t++) {
       const sim = wordSimilarity(tokens[t].word, w)
       if (sim >= (w.length >= 5 ? 0.84 : 0.99)) {
@@ -344,7 +455,7 @@ export function evaluateLocalWindow(
           match: {
             index: t,
             matchedWords: 1,
-            confidence: Math.min(0.92, Math.max(0.55, speechConfidence * 0.8 * sim)),
+            confidence: Math.min(0.92, Math.max(0.55, speechConfidence * 0.82 * sim)),
           },
           adherenceRatio,
           spokenCount: recent.length,

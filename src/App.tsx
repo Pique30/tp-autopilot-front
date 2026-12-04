@@ -763,6 +763,7 @@ export default function App() {
       : 0
   }, [
     isPresenterWindow,
+    isPresenterView,
     page,
     block?.id,
     block?.richText,
@@ -873,9 +874,12 @@ export default function App() {
     }, 1000)
     let animId = 0
     let last = performance.now()
-    const stepVoiceScroll = (now: number) => {
-      const dt = Math.min(0.08, (now - last) / 1000)
+    let lastTickedAt = last
+
+    const advanceVoiceFrame = (now: number) => {
+      const dt = Math.min(0.12, Math.max(0.01, (now - last) / 1000))
       last = now
+      lastTickedAt = now
       const el = viewport.current
       const rt = readingText.current
       const targetFrac = voiceTargetFracRef.current
@@ -889,11 +893,11 @@ export default function App() {
           anchorFrac.current ??
           Math.max(0, (el.scrollTop + guideY - contentTop) / rt.offsetHeight)
         const diff = targetFrac - currentFrac
-        if (Math.abs(diff) > 0.0015) {
+        if (Math.abs(diff) > 0.0008) {
           const nextFrac =
-            Math.abs(diff) < 0.003
+            Math.abs(diff) < 0.002
               ? targetFrac
-              : currentFrac + diff * Math.min(1, dt * 7.5)
+              : currentFrac + diff * Math.min(1, dt * 8.5)
           anchorFrac.current = nextFrac
           const nextTop = Math.max(
             0,
@@ -914,11 +918,25 @@ export default function App() {
           }
         }
       }
+    }
+
+    const stepVoiceScroll = (now: number) => {
+      advanceVoiceFrame(now)
       animId = window.requestAnimationFrame(stepVoiceScroll)
     }
     animId = window.requestAnimationFrame(stepVoiceScroll)
+
+    // Fallback caso a aba do operador fique oculta atrás da janela ?view=presenter
+    const bgIntervalId = window.setInterval(() => {
+      const now = performance.now()
+      if (now - lastTickedAt > 110) {
+        advanceVoiceFrame(now)
+      }
+    }, 120)
+
     return () => {
       window.clearInterval(elapsedId)
+      window.clearInterval(bgIntervalId)
       window.cancelAnimationFrame(animId)
     }
   }, [voiceFollowing, isPresenterWindow, guidePos, broadcastScroll])
@@ -956,34 +974,38 @@ export default function App() {
     }
   }, [])
 
-  const stopSpeechRecognition = useCallback(
-    (nextStatus: SttStatus = "idle") => {
-      sttShouldRunRef.current = false
-      if (sttRestartTimerRef.current !== null) {
-        window.clearTimeout(sttRestartTimerRef.current)
-        sttRestartTimerRef.current = null
-      }
-      if (contextBadgeTimerRef.current !== null) {
-        window.clearTimeout(contextBadgeTimerRef.current)
-        contextBadgeTimerRef.current = null
-      }
-      if (recognitionRef.current) {
-        const rec = recognitionRef.current
-        recognitionRef.current = null
-        rec.onstart = null
-        rec.onend = null
-        rec.onerror = null
-        rec.onresult = null
+  const teardownRecognition = useCallback(() => {
+    sttShouldRunRef.current = false
+    if (sttRestartTimerRef.current !== null) {
+      window.clearTimeout(sttRestartTimerRef.current)
+      sttRestartTimerRef.current = null
+    }
+    if (contextBadgeTimerRef.current !== null) {
+      window.clearTimeout(contextBadgeTimerRef.current)
+      contextBadgeTimerRef.current = null
+    }
+    if (recognitionRef.current) {
+      const rec = recognitionRef.current
+      recognitionRef.current = null
+      rec.onstart = null
+      rec.onend = null
+      rec.onerror = null
+      rec.onresult = null
+      try {
+        rec.stop()
+      } catch {
         try {
-          rec.stop()
+          rec.abort()
         } catch {
-          try {
-            rec.abort()
-          } catch {
-            /* Ignora erro ao encerrar SpeechRecognition */
-          }
+          /* Ignora erro ao encerrar SpeechRecognition */
         }
       }
+    }
+  }, [])
+
+  const stopSpeechRecognition = useCallback(
+    (nextStatus: SttStatus = "idle") => {
+      teardownRecognition()
       offScriptStreakRef.current = 0
       firstDeviationAtRef.current = null
       resumeStreakRef.current = 0
@@ -1004,7 +1026,7 @@ export default function App() {
         voiceContextNote: "",
       })
     },
-    [broadcastState],
+    [broadcastState, teardownRecognition],
   )
 
   // RF10 + prioridade humana: pausa rolagem automática e/ou voz quando operador intervém
@@ -1020,7 +1042,7 @@ export default function App() {
         pauseVoice &&
         (voiceFollowingRef.current || voiceTrackingModeRef.current !== "idle")
       ) {
-        sttShouldRunRef.current = false
+        teardownRecognition()
         voiceFollowingRef.current = false
         setVoiceFollowing(false)
         voiceTrackingModeRef.current = "idle"
@@ -1043,7 +1065,7 @@ export default function App() {
         })
       }
     },
-    [broadcastState],
+    [broadcastState, teardownRecognition],
   )
 
   const startMicMonitoring = useCallback(async (): Promise<boolean> => {
@@ -1329,10 +1351,20 @@ export default function App() {
     const launchRecognition = () => {
       if (!sttShouldRunRef.current) return
       if (recognitionRef.current) {
+        const prev = recognitionRef.current
+        recognitionRef.current = null
+        prev.onstart = null
+        prev.onend = null
+        prev.onerror = null
+        prev.onresult = null
         try {
-          recognitionRef.current.stop()
+          prev.stop()
         } catch {
-          /* Ignora */
+          try {
+            prev.abort()
+          } catch {
+            /* Ignora */
+          }
         }
       }
       const rec = new SpeechCtor()
@@ -1358,16 +1390,26 @@ export default function App() {
         }
         lastSpeechEventAtRef.current = now
 
-        let combined = ""
+        let currentSlice = ""
         let rawConfidence = 0.86
-        for (let i = Math.max(0, event.resultIndex - 1); i < event.results.length; i++) {
+        for (let i = event.resultIndex; i < event.results.length; i++) {
           const res = event.results[i]
           const alt = res?.[0]
           if (alt?.transcript) {
-            combined += `${alt.transcript} `
+            currentSlice += `${alt.transcript} `
             if (typeof alt.confidence === "number" && alt.confidence > 0) {
               rawConfidence = alt.confidence
             }
+          }
+        }
+        let combined = currentSlice.trim()
+        if (
+          event.resultIndex > 0 &&
+          combined.split(/\s+/).filter(Boolean).length < 2
+        ) {
+          const prevAlt = event.results[event.resultIndex - 1]?.[0]?.transcript
+          if (prevAlt) {
+            combined = `${prevAlt} ${combined}`.trim()
           }
         }
         const cleanedTranscript = combined.trim()
@@ -1387,10 +1429,12 @@ export default function App() {
 
         const container = readingText.current
         if (!container || !container.offsetHeight) return
-        const tokens =
-          wordTokensRef.current.length > 0
-            ? wordTokensRef.current
-            : extractParagraphWordTokens(container)
+        const needsReextract =
+          wordTokensRef.current.length === 0 ||
+          !wordTokensRef.current[0]?.node.isConnected
+        const tokens = needsReextract
+          ? extractParagraphWordTokens(container)
+          : wordTokensRef.current
         wordTokensRef.current = tokens
         if (tokens.length === 0) return
 
@@ -1402,8 +1446,8 @@ export default function App() {
           wordCursorRef.current,
           cleanedTranscript,
           rawConfidence,
-          isImprov ? 4 : 3,
-          isImprov ? 55 : 30,
+          isImprov ? 6 : 5,
+          isImprov ? 65 : 45,
         )
 
         const curState = latestStateRef.current
@@ -1419,7 +1463,7 @@ export default function App() {
         // 1) Aderência válida ao trecho local do bloco atual (RF11 / RF13)
         if (
           evalRes.match &&
-          (evalRes.match.matchedWords >= 2 || evalRes.adherenceRatio >= 0.42)
+          (evalRes.match.matchedWords >= 2 || evalRes.adherenceRatio >= 0.35)
         ) {
           offScriptStreakRef.current = 0
           firstDeviationAtRef.current = null
@@ -1471,10 +1515,11 @@ export default function App() {
           }
 
           resumeStreakRef.current = 0
-          wordCursorRef.current = Math.max(
-            wordCursorRef.current,
-            evalRes.match.index,
-          )
+          // Permite leve ajuste regressivo para frase repetida; avança normalmente na leitura
+          wordCursorRef.current =
+            evalRes.match.matchedWords >= 2
+              ? evalRes.match.index
+              : Math.max(wordCursorRef.current, evalRes.match.index)
           setSttConfidence(Math.round(evalRes.match.confidence * 100))
           setSttMatchedLabel(
             `[${blkPrefix}] palavra ${wordCursorRef.current + 1}/${tokens.length}`,
@@ -1594,8 +1639,9 @@ export default function App() {
         // 3) Detecção de Improviso (RF12): desvio consistente sem corresponder a outro bloco
         if (
           currentMode === "synced" &&
-          evalRes.spokenCount >= 3 &&
-          evalRes.adherenceRatio < 0.25
+          !evalRes.match &&
+          evalRes.spokenCount >= 4 &&
+          evalRes.adherenceRatio < 0.22
         ) {
           offScriptStreakRef.current += 1
           if (firstDeviationAtRef.current === null) {
@@ -1603,8 +1649,8 @@ export default function App() {
           }
           const devElapsed = now - firstDeviationAtRef.current
           if (
-            (evalRes.spokenCount >= 6 && devElapsed >= 850) ||
-            (offScriptStreakRef.current >= 3 && devElapsed >= 1300)
+            (evalRes.spokenCount >= 6 && devElapsed >= 1000) ||
+            (offScriptStreakRef.current >= 3 && devElapsed >= 1500)
           ) {
             updateAnchor()
             voiceTargetFracRef.current = null
@@ -1878,7 +1924,7 @@ export default function App() {
       next &&
       (voiceFollowingRef.current || voiceTrackingModeRef.current !== "idle")
     ) {
-      sttShouldRunRef.current = false
+      teardownRecognition()
       voiceFollowingRef.current = false
       setVoiceFollowing(false)
       voiceTrackingModeRef.current = "idle"
@@ -1899,7 +1945,7 @@ export default function App() {
       elapsed: latestStateRef.current.elapsed,
       anchorFrac: anchorFrac.current,
     })
-  }, [broadcastState, updateAnchor])
+  }, [broadcastState, teardownRecognition, updateAnchor])
 
   const selectBlock = useCallback(
     (index: number) => {
@@ -1908,7 +1954,7 @@ export default function App() {
         pendingContextJumpRef.current = null
         runningRef.current = false
         setRunning(false)
-        sttShouldRunRef.current = false
+        teardownRecognition()
         voiceFollowingRef.current = false
         setVoiceFollowing(false)
         voiceTrackingModeRef.current = "idle"
@@ -1916,6 +1962,8 @@ export default function App() {
         setVoiceContextNote("")
         voiceTargetFracRef.current = null
         wordCursorRef.current = 0
+        setSttConfidence(null)
+        setSttMatchedLabel("")
         if (sttStatusRef.current === "listening") {
           sttStatusRef.current = "paused-manual"
           setSttStatus("paused-manual")
@@ -1932,7 +1980,7 @@ export default function App() {
         })
       }
     },
-    [script?.blocks.length, broadcastState],
+    [script?.blocks.length, broadcastState, teardownRecognition],
   )
   const manualScroll = useCallback(
     (delta: number) => {
@@ -1967,7 +2015,7 @@ export default function App() {
     pendingContextJumpRef.current = null
     runningRef.current = false
     setRunning(false)
-    sttShouldRunRef.current = false
+    teardownRecognition()
     voiceFollowingRef.current = false
     setVoiceFollowing(false)
     voiceTrackingModeRef.current = "idle"
@@ -1975,6 +2023,8 @@ export default function App() {
     setVoiceContextNote("")
     voiceTargetFracRef.current = null
     wordCursorRef.current = 0
+    setSttConfidence(null)
+    setSttMatchedLabel("")
     if (sttStatusRef.current === "listening") {
       sttStatusRef.current = "paused-manual"
       setSttStatus("paused-manual")
@@ -2003,7 +2053,7 @@ export default function App() {
       })
       return next
     })
-  }, [broadcastState])
+  }, [broadcastState, teardownRecognition])
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -2150,7 +2200,7 @@ export default function App() {
     runningRef.current = false
     setRunning(false)
     if (voiceFollowingRef.current || voiceTrackingModeRef.current !== "idle") {
-      sttShouldRunRef.current = false
+      teardownRecognition()
       voiceFollowingRef.current = false
       setVoiceFollowing(false)
       voiceTrackingModeRef.current = "idle"
@@ -2175,7 +2225,7 @@ export default function App() {
     pendingContextJumpRef.current = null
     runningRef.current = false
     setRunning(false)
-    sttShouldRunRef.current = false
+    teardownRecognition()
     voiceFollowingRef.current = false
     setVoiceFollowing(false)
     voiceTrackingModeRef.current = "idle"
@@ -2183,6 +2233,8 @@ export default function App() {
     setVoiceContextNote("")
     voiceTargetFracRef.current = null
     wordCursorRef.current = 0
+    setSttConfidence(null)
+    setSttMatchedLabel("")
     if (sttStatusRef.current === "listening") {
       setSttStatus("paused-manual")
     }
